@@ -243,6 +243,234 @@ mod tests {
             });
         });
     }
+
+    #[derive(Default)]
+    struct WakerStats {
+        wakes: std::sync::atomic::AtomicUsize,
+        clones: std::sync::atomic::AtomicUsize,
+        drops: std::sync::atomic::AtomicUsize,
+    }
+
+    fn tracked_waker(stats: std::sync::Arc<WakerStats>) -> core::task::Waker {
+        use core::task::{RawWaker, RawWakerVTable, Waker};
+        use std::sync::Arc;
+
+        unsafe fn clone_raw(ptr: *const ()) -> RawWaker {
+            let arc = Arc::from_raw(ptr as *const WakerStats);
+            arc.clones.fetch_add(1, Ordering::Relaxed);
+            let cloned = arc.clone();
+            core::mem::forget(arc);
+            RawWaker::new(Arc::into_raw(cloned) as *const (), &VTABLE)
+        }
+        unsafe fn wake_raw(ptr: *const ()) {
+            let arc = Arc::from_raw(ptr as *const WakerStats);
+            arc.wakes.fetch_add(1, Ordering::Relaxed);
+            arc.drops.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe fn wake_by_ref_raw(ptr: *const ()) {
+            let arc = &*(ptr as *const WakerStats);
+            arc.wakes.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe fn drop_raw(ptr: *const ()) {
+            let arc = Arc::from_raw(ptr as *const WakerStats);
+            arc.drops.fetch_add(1, Ordering::Relaxed);
+        }
+
+        static VTABLE: RawWakerVTable =
+            RawWakerVTable::new(clone_raw, wake_raw, wake_by_ref_raw, drop_raw);
+
+        let raw = RawWaker::new(Arc::into_raw(stats) as *const (), &VTABLE);
+        unsafe { Waker::from_raw(raw) }
+    }
+
+    #[test]
+    fn register_caches_and_replaces_waker_slots() {
+        use std::sync::Arc;
+
+        let mut sink = WakeSink::new();
+        let source = sink.source();
+
+        let s1 = Arc::new(WakerStats::default());
+        let s2 = Arc::new(WakerStats::default());
+        let s3 = Arc::new(WakerStats::default());
+        let w1 = tracked_waker(s1.clone());
+        let w2 = tracked_waker(s2.clone());
+        let w3 = tracked_waker(s3.clone());
+
+        // Dummy notify before any registration delivers nothing.
+        source.notify();
+        assert_eq!(s1.wakes.load(Ordering::Relaxed), 0);
+
+        // First registration clones w1 into redundant slot (slot 1); notify flips INDEX 0 -> 1.
+        sink.register(&w1);
+        assert_eq!(s1.clones.load(Ordering::Relaxed), 1);
+        source.notify();
+        assert_eq!(s1.wakes.load(Ordering::Relaxed), 1);
+
+        // Re-registering the same waker hits fast path (no clone) and wakes slot 1 (UPDATE=0, INDEX=1).
+        sink.register(&w1);
+        assert_eq!(s1.clones.load(Ordering::Relaxed), 1);
+        source.notify();
+        assert_eq!(s1.wakes.load(Ordering::Relaxed), 2);
+
+        // Replace with w2 while unregistered (slot 0); notify flips INDEX 1 -> 0.
+        sink.register(&w2);
+        assert_eq!(s2.clones.load(Ordering::Relaxed), 1);
+        source.notify();
+        assert_eq!(s1.wakes.load(Ordering::Relaxed), 2);
+        assert_eq!(s2.wakes.load(Ordering::Relaxed), 1);
+
+        // Replace with w3 while R=1, U=1 (re-register w1 then overwrite with w3 before notify).
+        sink.register(&w1);
+        sink.register(&w3);
+        source.notify();
+        assert_eq!(s1.wakes.load(Ordering::Relaxed), 2);
+        assert_eq!(s2.wakes.load(Ordering::Relaxed), 1);
+        assert_eq!(s3.wakes.load(Ordering::Relaxed), 1);
+
+        // Subsequent dummy notify delivers nothing.
+        source.notify();
+        assert_eq!(s3.wakes.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn unregister_active_and_idle_paths() {
+        use std::sync::Arc;
+
+        let mut sink = WakeSink::new();
+        let source = sink.source();
+
+        let s1 = Arc::new(WakerStats::default());
+        let w1 = tracked_waker(s1.clone());
+
+        // Idle unregister before any registration is a no-op.
+        sink.unregister();
+        source.notify();
+        assert_eq!(s1.wakes.load(Ordering::Relaxed), 0);
+
+        // Active unregister suppresses the subsequent notification while keeping the waker cached.
+        sink.register(&w1);
+        assert_eq!(s1.clones.load(Ordering::Relaxed), 1);
+        sink.unregister();
+        source.notify();
+        assert_eq!(s1.wakes.load(Ordering::Relaxed), 0);
+
+        // Cached waker is reused without cloning; notify wakes it once.
+        sink.register(&w1);
+        assert_eq!(s1.clones.load(Ordering::Relaxed), 1);
+        source.notify();
+        assert_eq!(s1.wakes.load(Ordering::Relaxed), 1);
+
+        // Idle unregister after notify keeps the sink unregistered and retains the cached waker.
+        sink.unregister();
+        source.notify();
+        assert_eq!(s1.wakes.load(Ordering::Relaxed), 1);
+        sink.register(&w1);
+        assert_eq!(s1.clones.load(Ordering::Relaxed), 1);
+        source.notify();
+        assert_eq!(s1.wakes.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn reentrant_notify_sets_and_unregisters_notification_bit() {
+        use core::task::{RawWaker, RawWakerVTable, Waker};
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        struct Reentrant {
+            waker: DiatomicWaker,
+            wakes: AtomicUsize,
+            reregister_before_notify: AtomicBool,
+            unregister_while_notified: AtomicBool,
+        }
+
+        unsafe fn clone_raw(ptr: *const ()) -> RawWaker {
+            let arc = Arc::from_raw(ptr as *const Reentrant);
+            let cloned = arc.clone();
+            core::mem::forget(arc);
+            RawWaker::new(Arc::into_raw(cloned) as *const (), &VTABLE)
+        }
+        unsafe fn wake_raw(ptr: *const ()) {
+            wake_by_ref_raw(ptr);
+            drop_raw(ptr);
+        }
+        unsafe fn wake_by_ref_raw(ptr: *const ()) {
+            let state = &*(ptr as *const Reentrant);
+            let n = state.wakes.fetch_add(1, Ordering::Relaxed);
+            if n == 0 {
+                if state.reregister_before_notify.load(Ordering::Relaxed) {
+                    // While LOCKED is held by the outer `notify()`, re-register the
+                    // same waker and issue a second `notify()` to set NOTIFICATION.
+                    let raw = clone_raw(ptr);
+                    let w = Waker::from_raw(raw);
+                    state.waker.register(&w);
+                }
+                state.waker.notify();
+                if state.unregister_while_notified.load(Ordering::Relaxed) {
+                    // Clearing REGISTERED | NOTIFICATION while LOCKED must
+                    // suppress the second wakeup in `try_unlock`.
+                    state.waker.unregister();
+                }
+            }
+        }
+        unsafe fn drop_raw(ptr: *const ()) {
+            drop(Arc::from_raw(ptr as *const Reentrant));
+        }
+
+        static VTABLE: RawWakerVTable =
+            RawWakerVTable::new(clone_raw, wake_raw, wake_by_ref_raw, drop_raw);
+
+        // Case 1: re-entrant notify with R=1 sets NOTIFICATION, causing `notify_locked` to wake twice.
+        let r1 = Arc::new(Reentrant {
+            waker: DiatomicWaker::new(),
+            wakes: AtomicUsize::new(0),
+            reregister_before_notify: AtomicBool::new(true),
+            unregister_while_notified: AtomicBool::new(false),
+        });
+        let w1 = unsafe {
+            Waker::from_raw(RawWaker::new(
+                Arc::into_raw(r1.clone()) as *const (),
+                &VTABLE,
+            ))
+        };
+        unsafe { r1.waker.register(&w1) };
+        r1.waker.notify();
+        assert_eq!(r1.wakes.load(Ordering::Relaxed), 2);
+
+        // Case 2: unregistering while NOTIFICATION is set cancels the second wakeup.
+        let r2 = Arc::new(Reentrant {
+            waker: DiatomicWaker::new(),
+            wakes: AtomicUsize::new(0),
+            reregister_before_notify: AtomicBool::new(true),
+            unregister_while_notified: AtomicBool::new(true),
+        });
+        let w2 = unsafe {
+            Waker::from_raw(RawWaker::new(
+                Arc::into_raw(r2.clone()) as *const (),
+                &VTABLE,
+            ))
+        };
+        unsafe { r2.waker.register(&w2) };
+        r2.waker.notify();
+        assert_eq!(r2.wakes.load(Ordering::Relaxed), 1);
+
+        // Case 3: re-entrant dummy notify while L=1, R=0 must NOT set NOTIFICATION.
+        let r3 = Arc::new(Reentrant {
+            waker: DiatomicWaker::new(),
+            wakes: AtomicUsize::new(0),
+            reregister_before_notify: AtomicBool::new(false),
+            unregister_while_notified: AtomicBool::new(false),
+        });
+        let w3 = unsafe {
+            Waker::from_raw(RawWaker::new(
+                Arc::into_raw(r3.clone()) as *const (),
+                &VTABLE,
+            ))
+        };
+        unsafe { r3.waker.register(&w3) };
+        r3.waker.notify();
+        assert_eq!(r3.wakes.load(Ordering::Relaxed), 1);
+    }
 }
 
 /// Loom tests.

@@ -96,15 +96,19 @@ impl DiatomicWaker {
     ///
     /// This automatically unregisters any waker that may have been previously
     /// registered.
+    #[inline]
     pub fn notify(&self) {
         // Transitions: see `try_lock` and `try_unlock`.
 
-        let mut state = if let Ok(s) = try_lock(&self.state) {
-            s
-        } else {
-            return;
-        };
+        if let Ok(state) = try_lock(&self.state) {
+            self.notify_locked(state);
+        }
+    }
 
+    /// Sends notifications while holding the notifier lock until `try_unlock`
+    /// succeeds.
+    #[inline(never)]
+    fn notify_locked(&self, mut state: usize) {
         loop {
             let idx = state & INDEX;
 
@@ -136,37 +140,25 @@ impl DiatomicWaker {
     ///
     /// The `register`, `unregister` and `wait_until` methods cannot be used
     /// concurrently from multiple threads.
+    #[inline]
     pub unsafe fn register(&self, waker: &Waker) {
         // Transitions if the new waker is the same as the one currently stored.
         //
         // |  N  L  R  U  I  |  N  L  R  U  I  |
         // |-----------------|-----------------|
         // |  n  l  r  u  i  |  n  l  1  u  i  |
-        //
-        //
-        // Transitions if the new waker needs to be stored:
-        //
-        // Step 1 (only necessary if the state initially indicates R=U=1):
-        //
-        // |  N  L  R  U  I  |  N  L  R  U  I  |
-        // |-----------------|-----------------|
-        // |  n  l  r  u  i  |  0  l  0  u  i  |
-        //
-        // Step 2:
-        //
-        // |  N  L  R  U  I  |  N  L  R  U  I  |
-        // |-----------------|-----------------|
-        // |  n  l  r  u  i  |  n  l  1  1  i  |
 
-        // Ordering: Acquire ordering is necessary to synchronize with the
-        // Release unlocking operation in `notify`, which ensures that all calls
-        // to the waker in the redundant slot have completed.
-        let state = self.state.load(Ordering::Acquire);
+        // Ordering: Relaxed ordering suffices on the fast path because only
+        // this thread mutates the waker slots: `recent_idx` is invariant under
+        // concurrent notifier transitions and our own prior write to that slot
+        // is already visible. If the slow path is taken, it reloads `state`
+        // with Acquire ordering before mutating the redundant slot.
+        let state = self.state.load(Ordering::Relaxed);
 
         // Compute the index of the waker that was most recently updated. Note
         // that the value of `recent_idx` as computed below remains correct even
         // if the state is stale since only this thread can store new wakers.
-        let mut idx = state & INDEX;
+        let idx = state & INDEX;
         let recent_idx = if state & UPDATE == 0 {
             idx
         } else {
@@ -201,6 +193,38 @@ impl DiatomicWaker {
 
             return;
         }
+
+        self.register_slow(waker);
+    }
+
+    /// Cold path for storing a new or changed waker into the redundant slot.
+    ///
+    /// # Safety
+    ///
+    /// The `register`, `unregister` and `wait_until` methods cannot be used
+    /// concurrently from multiple threads.
+    #[cold]
+    #[inline(never)]
+    unsafe fn register_slow(&self, waker: &Waker) {
+        // Transitions when the new waker needs to be stored:
+        //
+        // Step 1 (only necessary if the state initially indicates R=U=1):
+        //
+        // |  N  L  R  U  I  |  N  L  R  U  I  |
+        // |-----------------|-----------------|
+        // |  n  l  r  u  i  |  0  l  0  u  i  |
+        //
+        // Step 2:
+        //
+        // |  N  L  R  U  I  |  N  L  R  U  I  |
+        // |-----------------|-----------------|
+        // |  n  l  r  u  i  |  n  l  1  1  i  |
+
+        // Ordering: Acquire ordering is necessary to synchronize with the
+        // Release unlocking operation in `notify`, which ensures that all calls
+        // to the waker in the redundant slot have completed.
+        let state = self.state.load(Ordering::Acquire);
+        let mut idx = state & INDEX;
 
         // The waker needs to be stored in the redundant slot.
         //
@@ -263,12 +287,21 @@ impl DiatomicWaker {
     ///
     /// The `register`, `unregister` and `wait_until` methods cannot be used
     /// concurrently from multiple threads.
+    #[inline]
     pub unsafe fn unregister(&self) {
         // Transitions:
         //
         // |  N  L  R  U  I  |  N  L  R  U  I  |
         // |-----------------|-----------------|
         // |  n  l  r  u  i  |  0  l  0  u  i  |
+
+        // Fast path: only this thread can set `REGISTERED`, and `NOTIFICATION`
+        // implies `REGISTERED`. By single-thread coherence, if this Relaxed
+        // load observes both bits cleared, neither bit is set or can be set
+        // concurrently, so the Relaxed RMW can be skipped.
+        if self.state.load(Ordering::Relaxed) & (REGISTERED | NOTIFICATION) == 0 {
+            return;
+        }
 
         // Modify the state. Note that the waker is not dropped: caching it can
         // avoid a waker drop/cloning cycle (typically, 2 RMWs) in the frequent
@@ -365,22 +398,16 @@ unsafe impl Sync for DiatomicWaker {}
 /// |  0  1  0  u  i  |  0  1  0  u  i  | (failure)
 /// |  n  1  1  u  i  |  1  1  1  u  i  | (failure)
 ///
+#[inline]
 fn try_lock(state: &AtomicUsize) -> Result<usize, ()> {
     let mut old_state = state.load(Ordering::Relaxed);
 
     loop {
         if old_state & (LOCKED | REGISTERED) == REGISTERED {
-            // Success path.
-
-            // If `UPDATE` is set, clear `UPDATE` and flip `INDEX` with the xor
-            // mask.
-            let update_bit = old_state & UPDATE;
-            let xor_mask = update_bit | (update_bit >> 1);
-
-            // Set `LOCKED` and clear `REGISTERED` with the xor mask.
-            let xor_mask = xor_mask | LOCKED | REGISTERED;
-
-            let new_state = old_state ^ xor_mask;
+            // Success path: since `LOCKED` is 0, `NOTIFICATION` is also 0.
+            // Clear `REGISTERED` and `UPDATE`, set `LOCKED`, and flip `INDEX`
+            // if `UPDATE` was set.
+            let new_state = LOCKED | ((old_state ^ (old_state >> 1)) & INDEX);
 
             // Ordering: Acquire is necessary to synchronize with the Release
             // ordering in `register` so that the new waker, if any, is visible.
@@ -398,12 +425,26 @@ fn try_lock(state: &AtomicUsize) -> Result<usize, ()> {
                 Ok(_) => return Ok(new_state),
                 Err(s) => old_state = s,
             }
+        } else if old_state & REGISTERED == 0 {
+            // Failure path (no waker registered).
+            //
+            // Ordering: `fetch_or(0, Release)` is a Release RMW on `state` that
+            // synchronizes with the Acquire and AcqRel RMWs in `register` and
+            // ensures that either the predicate set before the call to `notify`
+            // will be visible after the call to `register`, or the registered
+            // waker will be visible during the call to `notify` (or both).
+            // Unlike a CAS loop, it does not retry on concurrent `LOCKED`,
+            // `UPDATE`, or `INDEX` transitions while `REGISTERED` remains clear.
+            let prev = state.fetch_or(0, Ordering::Release);
+            if prev & REGISTERED == 0 {
+                return Err(());
+            }
+            old_state = prev;
         } else {
-            // Failure path.
-
-            // Set the `NOTIFICATION` bit if `REGISTERED` was set.
-            let registered_bit = old_state & REGISTERED;
-            let new_state = old_state | (registered_bit << 2);
+            // Failure path (lock already held while a waker is registered):
+            // set the `NOTIFICATION` bit so the lock holder sends another
+            // notification.
+            let new_state = old_state | NOTIFICATION;
 
             // Ordering: Release ordering synchronizes with the Acquire and
             // AcqRel RMWs in `register` and ensures that either the predicate
@@ -419,7 +460,7 @@ fn try_lock(state: &AtomicUsize) -> Result<usize, ()> {
                 Ok(_) => return Err(()),
                 Err(s) => old_state = s,
             }
-        };
+        }
     }
 }
 
